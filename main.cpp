@@ -1,5 +1,4 @@
-// main.cpp - Part 1/2
-// Qt 5.12 single-file demo (part 1)
+// main.cpp - Qt Virtual Archive Browser (Enhanced)
 
 #include <QtWidgets>
 #include <QStandardPaths>
@@ -9,6 +8,10 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QMimeData>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QDebug>
 
 // --- ArchiveHandler base class ---
 class ArchiveHandler : public QObject {
@@ -20,12 +23,14 @@ public:
     virtual QString archivePath() const = 0;
     virtual QStringList listEntries(const QString &prefix = QString()) const = 0;
     virtual bool extractEntryToTemp(const QString &entry, QString &outPath) = 0;
+    virtual bool extractEntry(const QString &entry, const QString &destDir) = 0;
     virtual bool extractAll(const QString &destDir) = 0;
-    virtual bool addFiles(const QStringList &files, const QString &destPathInArchive) = 0;
+    virtual bool addFiles(const QStringList &paths, const QString &destPathInArchive) = 0;
     virtual bool removeEntries(const QStringList &entries) = 0;
     virtual void setPassword(const QString &pw) = 0;
 };
 
+// --- CLI fallback ArchiveHandler implementation ---
 // --- CLI fallback ArchiveHandler implementation ---
 class CliArchiveHandler : public ArchiveHandler {
 public:
@@ -38,26 +43,24 @@ public:
     }
     QString archivePath() const override { return m_archive; }
 
-    // note: returns entries optionally filtered by prefix
     QStringList listEntries(const QString &prefix = QString()) const override {
         QStringList entries;
         QProcess p;
         QStringList args;
         args << "-Z" << "-1" << m_archive;
         if (!m_password.isEmpty()) {
-            // unzip: -P password (note: insecure on CLI, but ok for demo)
             args.prepend(m_password);
             args.prepend("-P");
         }
         p.start("unzip", args);
         p.waitForFinished(3000);
 
-        // if exit code non-zero and output empty, we may have a password issue
         QByteArray out = p.readAllStandardOutput();
-        QByteArray err = p.readAllStandardError();
         QTextStream ts(out);
         while (!ts.atEnd()) {
             QString line = ts.readLine().trimmed();
+            // Normalize backslashes to forward slashes for cross-platform consistency
+            line.replace('\\', '/');
             if (!line.isEmpty()) {
                 if (prefix.isEmpty() || line.startsWith(prefix)) entries << line;
             }
@@ -66,55 +69,215 @@ public:
     }
 
     bool extractEntryToTemp(const QString &entry, QString &outPath) override {
-        QString persistentTmp = QDir::temp().filePath(QString("qt_arch_tmp_%1").arg(QUuid::createUuid().toString()));
+        QString persistentTmp = QDir::temp().filePath(
+            QString("qt_arch_tmp_%1").arg(QUuid::createUuid().toString())
+        );
         QDir().mkpath(persistentTmp);
+
+        // Try direct extraction first.
+        // Also try entry/* because folders may not have explicit dir entries.
         QProcess p;
         QStringList args;
-        if (!m_password.isEmpty()) { args << "-P" << m_password; }
-        args << m_archive << entry << "-d" << persistentTmp;
+        if (!m_password.isEmpty()) args << "-P" << m_password;
+        args << "-o" << m_archive << entry << entry + "/*" << "-d" << persistentTmp;
+
         p.start("unzip", args);
         p.waitForFinished(-1);
-        if (p.exitCode() == 0) {
-            outPath = QDir(persistentTmp).filePath(entry);
+
+        QString candidate = QDir(persistentTmp).filePath(entry);
+
+        // Fallback: extract everything, then locate the requested entry.
+        if (!QFileInfo(candidate).exists()) {
+            QProcess p2;
+            QStringList args2;
+            if (!m_password.isEmpty()) args2 << "-P" << m_password;
+            args2 << "-o" << m_archive << "-d" << persistentTmp;
+
+            p2.start("unzip", args2);
+            p2.waitForFinished(-1);
+        }
+
+        if (QFileInfo(candidate).exists()) {
+            outPath = candidate;
             return true;
         }
+
+        qDebug() << "extractEntryToTemp failed for:" << entry;
+        qDebug() << "unzip error:" << p.readAllStandardError();
         return false;
     }
 
-    bool extractAll(const QString &destDir) override {
+    bool extractEntry(const QString &entry, const QString &destDir) override {
+        QTemporaryDir tmp;
+        if (!tmp.isValid()) return false;
+
+        // Try targeted extraction first.
         QProcess p;
         QStringList args;
-        if (!m_password.isEmpty()) { args << "-P" << m_password; }
-        args << m_archive << "-d" << destDir;
+        if (!m_password.isEmpty()) args << "-P" << m_password;
+        args << "-o" << m_archive << entry << entry + "/*" << "-d" << tmp.path();
+
         p.start("unzip", args);
         p.waitForFinished(-1);
-        return p.exitCode() == 0;
+
+        QString src = QDir(tmp.path()).filePath(entry);
+
+        // Fallback: extract the whole archive, then copy out the requested entry.
+        if (!QFileInfo(src).exists()) {
+            QProcess p2;
+            QStringList args2;
+            if (!m_password.isEmpty()) args2 << "-P" << m_password;
+            args2 << "-o" << m_archive << "-d" << tmp.path();
+
+            p2.start("unzip", args2);
+            p2.waitForFinished(-1);
+        }
+
+        if (!QFileInfo(src).exists()) {
+            qDebug() << "extractEntry failed for:" << entry;
+            qDebug() << "unzip error:" << p.readAllStandardError();
+            return false;
+        }
+
+        QDir().mkpath(destDir);
+
+        // Extract using only the final name.
+        // Example:
+        //   entry = "folder/subfolder/file.zip"
+        //   saves as: destDir/file.zip
+        //
+        //   entry = "folder/subfolder"
+        //   saves as: destDir/subfolder
+        QString dst = QDir(destDir).filePath(QFileInfo(entry).fileName());
+
+        // Remove existing destination if present.
+        QFileInfo dstInfo(dst);
+        if (dstInfo.exists()) {
+            if (dstInfo.isDir()) {
+                QDir(dst).removeRecursively();
+            } else {
+                QFile::remove(dst);
+            }
+        }
+
+        if (QFileInfo(src).isDir()) {
+            copyDirectoryRecursive(src, dst);
+            return true;
+        }
+
+        return QFile::copy(src, dst);
     }
 
-    bool addFiles(const QStringList &files, const QString &) override {
-        // zip archive.zip files...
-        QStringList args;
-        args << m_archive;
-        for (const QString &f : files) args << f;
+    bool extractAll(const QString &destDir) override {
+        QDir().mkpath(destDir);
+
         QProcess p;
+        QStringList args;
+        if (!m_password.isEmpty()) args << "-P" << m_password;
+        args << "-o" << m_archive << "-d" << destDir;
+
+        p.start("unzip", args);
+        p.waitForFinished(-1);
+
+        if (p.exitCode() != 0) {
+            qDebug() << "extractAll failed:" << p.readAllStandardError();
+            return false;
+        }
+
+        return true;
+    }
+
+    bool addFiles(const QStringList &paths, const QString &destPathInArchive) override {
+        QTemporaryDir tmpDir;
+        if (!tmpDir.isValid()) return false;
+
+        // Strategy: Build the EXACT tree we want inside tmpDir, then zip the top level.
+        // This prevents zip from stripping directory names or failing on relative paths.
+        QString baseDir = tmpDir.path();
+        if (!destPathInArchive.isEmpty()) {
+            baseDir = QDir(tmpDir.path()).filePath(destPathInArchive);
+            QDir().mkpath(baseDir);
+        }
+
+        for (const QString &p : paths) {
+            QFileInfo fi(p);
+            QString destAbs = QDir(baseDir).filePath(fi.fileName());
+
+            if (fi.isDir()) {
+                copyDirectoryRecursive(p, destAbs);
+            } else {
+                QFile::copy(p, destAbs);
+            }
+        }
+
+        // Get the top-level entries of our temporary structure to pass to zip
+        QDir tmpDirObj(tmpDir.path());
+        QStringList topLevelEntries = tmpDirObj.entryList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot);
+
+        if (topLevelEntries.isEmpty()) return true;
+
+        QProcess p;
+        p.setWorkingDirectory(tmpDir.path());
+        QStringList args;
+        if (!m_password.isEmpty()) { args << "-P" << m_password; }
+        args << "-r" << m_archive;
+        args += topLevelEntries;
+
         p.start("zip", args);
         p.waitForFinished(-1);
-        return p.exitCode() == 0;
+
+        if (p.exitCode() != 0) {
+            qDebug() << "Zip add failed:" << p.readAllStandardError();
+            qDebug() << "Command was: zip" << args.join(" ");
+            qDebug() << "Working dir:" << tmpDir.path();
+            return false;
+        }
+        return true;
     }
 
     bool removeEntries(const QStringList &entries) override {
+        if (entries.isEmpty()) return true;
         QStringList args;
-        args << m_archive;
-        for (const QString &e : entries) args << e;
+        if (!m_password.isEmpty()) { args << "-P" << m_password; }
+        args << "-d" << m_archive;
+        args += entries;
+
         QProcess p;
-        p.start("zip", QStringList{"-d"} + args);
+        p.start("zip", args);
         p.waitForFinished(-1);
+        if (p.exitCode() != 0) qDebug() << "Zip delete failed:" << p.readAllStandardError();
         return p.exitCode() == 0;
     }
 
     void setPassword(const QString &pw) override { m_password = pw; }
 
 private:
+    static void copyDirectoryRecursive(const QString &src, const QString &dst) {
+        QDir srcDir(src);
+        if (!srcDir.exists()) return;
+        QDir().mkpath(dst);
+
+        QStringList entries = srcDir.entryList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot);
+        if (entries.isEmpty()) {
+            // ZIP format doesn't support empty directories; add a placeholder so the structure is preserved
+            QFile placeholder(QDir(dst).filePath(".placeholder"));
+            if (placeholder.open(QIODevice::WriteOnly)) {
+                placeholder.close();
+            }
+            return;
+        }
+
+        for (const QString &entry : entries) {
+            QString srcPath = srcDir.filePath(entry);
+            QString dstPath = QDir(dst).filePath(entry);
+            if (QFileInfo(srcPath).isDir()) {
+                copyDirectoryRecursive(srcPath, dstPath);
+            } else {
+                QFile::copy(srcPath, dstPath);
+            }
+        }
+    }
+
     QString m_archive;
     QString m_password;
 };
@@ -147,7 +310,6 @@ public:
         endResetModel();
     }
 
-    // populate only items from the entries list (flat) - used for initial root population
     void populateFromList(const QStringList &entries, const QString &prefix = QString(), ArchiveItem *parentNode = nullptr) {
         if (!parentNode) parentNode = root;
         for (const QString &e : entries) {
@@ -222,30 +384,22 @@ public:
     }
 
     Qt::ItemFlags flags(const QModelIndex &index) const override {
-        if (!index.isValid()) return Qt::NoItemFlags;
-        return Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsDropEnabled;
+        Qt::ItemFlags defaultFlags = Qt::ItemIsEnabled | Qt::ItemIsSelectable;
+        if (index.isValid()) {
+            ArchiveItem *it = static_cast<ArchiveItem*>(index.internalPointer());
+            if (it->type == ArchiveItem::NodeType::Folder || it->type == ArchiveItem::NodeType::ArchiveFolder) {
+                return defaultFlags | Qt::ItemIsDropEnabled;
+            }
+        } else {
+            return defaultFlags | Qt::ItemIsDropEnabled; // Allow dropping on root
+        }
+        return defaultFlags;
     }
 
     QString pathForIndex(const QModelIndex &idx) const {
         if (!idx.isValid()) return QString();
         ArchiveItem *it = static_cast<ArchiveItem*>(idx.internalPointer());
         return it->fullPathInArchive;
-    }
-
-    // helper: find node by path (full path)
-    ArchiveItem* findNodeByPath(const QString &path, ArchiveItem *start = nullptr) const {
-        if (!start) start = root;
-        if (path.isEmpty()) return start;
-        QStringList parts = path.split('/', QString::SkipEmptyParts);
-        ArchiveItem *cur = start;
-        for (const QString &p : parts) {
-            bool found=false;
-            for (ArchiveItem *ch : cur->children) {
-                if (ch->name == p) { cur = ch; found=true; break; }
-            }
-            if (!found) return nullptr;
-        }
-        return cur;
     }
 
 private:
@@ -289,10 +443,43 @@ static ArchiveMetadata loadMetadata(ArchiveHandler *backend) {
     return meta;
 }
 
-// Forward declare MainWindow
-// main.cpp - Part 2/2
-// Qt 5.12 single-file demo (part 2)
+// --- Custom TreeView for Drag & Drop ---
+class ArchiveTreeView : public QTreeView {
+    Q_OBJECT
+public:
+    ArchiveTreeView(QWidget *parent = nullptr) : QTreeView(parent) {
+        setAcceptDrops(true);
+        setDropIndicatorShown(true);
+    }
+protected:
+    void dragEnterEvent(QDragEnterEvent *event) override {
+        if (event->mimeData()->hasUrls()) {
+            event->acceptProposedAction();
+        } else {
+            QTreeView::dragEnterEvent(event);
+        }
+    }
+    void dragMoveEvent(QDragMoveEvent *event) override {
+        if (event->mimeData()->hasUrls()) {
+            event->acceptProposedAction();
+        } else {
+            QTreeView::dragMoveEvent(event);
+        }
+    }
+    void dropEvent(QDropEvent *event) override {
+        if (event->mimeData()->hasUrls()) {
+            QModelIndex idx = indexAt(event->pos());
+            emit urlsDropped(event->mimeData()->urls(), idx);
+            event->acceptProposedAction();
+        } else {
+            QTreeView::dropEvent(event);
+        }
+    }
+signals:
+    void urlsDropped(const QList<QUrl> &urls, const QModelIndex &target);
+};
 
+// --- MainWindow ---
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -301,14 +488,16 @@ public:
         resize(1100, 650);
 
         fsModel = new QFileSystemModel(this);
-        fsModel->setRootPath(QDir::rootPath());
+      //  fsModel->setRootPath(QDir::rootPath());
+                fsModel->setRootPath(QApplication::applicationDirPath());
         fsView = new QTreeView;
         fsView->setModel(fsModel);
         for (int i = 1; i < fsModel->columnCount(); ++i) fsView->hideColumn(i);
         fsView->setHeaderHidden(true);
+        fsView->setDragEnabled(true); // Enable drag from local file system
 
         archiveModel = new ArchiveModel(this);
-        archiveView = new QTreeView;
+        archiveView = new ArchiveTreeView; // Use custom tree view
         archiveView->setModel(archiveModel);
         archiveView->setHeaderHidden(true);
         archiveView->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -316,7 +505,7 @@ public:
         connect(archiveView, &QTreeView::doubleClicked, this, &MainWindow::onArchiveDoubleClicked);
         connect(archiveView, &QTreeView::customContextMenuRequested, this, &MainWindow::onArchiveContextMenu);
         connect(archiveView, &QTreeView::expanded, this, &MainWindow::onArchiveExpanded);
-        connect(archiveView, &QTreeView::collapsed, this, &MainWindow::onArchiveCollapsed);
+        connect(archiveView, &ArchiveTreeView::urlsDropped, this, &MainWindow::onUrlsDropped);
 
         QToolBar *tb = addToolBar("main");
         QAction *openAct = tb->addAction(style()->standardIcon(QStyle::SP_DialogOpenButton), "Open .vfsarc");
@@ -339,9 +528,6 @@ public:
 
         backend = new CliArchiveHandler(this);
 
-        // password cache / global pool
-        // per-archive cached passwords (key = absolute archive path)
-        // globalPool stores all passwords entered this session to attempt across archives
         passwordCache = QMap<QString, QString>();
         globalPasswords = QStringList();
 
@@ -357,12 +543,10 @@ private slots:
             return;
         }
         currentArchive = file;
-        // try password flow -> try cached then global then prompt
         attemptPasswordAndLoadArchive(backend, file);
     }
 
     void onArchiveExpanded(const QModelIndex &idx) {
-        // lazy load children when expanding a folder node (only if not populated)
         if (!idx.isValid()) return;
         ArchiveItem *it = static_cast<ArchiveItem*>(idx.internalPointer());
         if (!it || it->childrenPopulated) return;
@@ -373,13 +557,7 @@ private slots:
         QStringList entries = backend->listEntries(prefix);
         archiveModel->populateFromList(entries, prefix, it);
         it->childrenPopulated = true;
-        // notify view layout changed
         archiveModel->layoutChanged();
-    }
-
-    void onArchiveCollapsed(const QModelIndex &idx) {
-        Q_UNUSED(idx);
-        // optional: do nothing, or free children to reduce memory
     }
 
     void onArchiveDoubleClicked(const QModelIndex &idx) {
@@ -387,165 +565,200 @@ private slots:
         ArchiveItem *it = static_cast<ArchiveItem*>(idx.internalPointer());
         QString entry = archiveModel->pathForIndex(idx);
         if (it->type == ArchiveItem::NodeType::ArchiveFolder) {
-            // nested open: extract nested archive to temp and open it with a new backend
             QString tmp;
             if (!backend->extractEntryToTemp(entry, tmp)) {
-                // Try passwords: maybe nested archive is encrypted; try cached/global
                 if (!tryPasswordsForEntryAndExtract(entry, tmp)) {
-                    promptPasswordForArchiveAndLoad(entry); // will prompt user for password to extract nested
+                    promptPasswordForArchiveAndLoad(entry);
                     return;
                 }
             }
-            // open nested by switching backend to nested temporary archive
             CliArchiveHandler *nested = new CliArchiveHandler(this);
             if (nested->openArchive(tmp)) {
-                // push current archive into stack for nested path tracking
                 archiveStack << QFileInfo(currentArchive).fileName() + ":" + entry;
                 updateStatusBar();
-                // switch backend to nested
                 delete backend;
                 backend = nested;
                 currentArchive = tmp;
-                archiveModel->clear();
-                archiveModel->populateFromList(backend->listEntries());
-                auto meta = loadMetadata(backend);
-                metadataView->setPlainText(QString("Nested Version: %1\nCreated: %2\nTags: %3")
-                                           .arg(meta.version).arg(meta.created).arg(meta.tags.join(", ")));
+                reloadArchive();
             }
             return;
         }
-        // else file: preview
         QString tmpPath;
         if (backend->extractEntryToTemp(entry, tmpPath)) previewFile(tmpPath);
     }
 
+    void onUrlsDropped(const QList<QUrl> &urls, const QModelIndex &target) {
+        QStringList localPaths;
+        for (const QUrl &url : urls) {
+            if (url.isLocalFile()) localPaths << url.toLocalFile();
+        }
+        if (localPaths.isEmpty()) return;
+
+        QString destPath = "";
+        if (target.isValid()) {
+            ArchiveItem *it = static_cast<ArchiveItem*>(target.internalPointer());
+            if (it->type == ArchiveItem::NodeType::Folder) destPath = it->fullPathInArchive;
+            else if (it->parent) destPath = it->parent->fullPathInArchive;
+        }
+
+        if (backend->addFiles(localPaths, destPath)) {
+            reloadArchive();
+            status->showMessage("Added items via drag & drop.");
+        } else {
+            QMessageBox::warning(this, "Error", "Failed to add dropped items.");
+        }
+    }
+
     void onArchiveContextMenu(const QPoint &pos) {
         QModelIndex idx = archiveView->indexAt(pos);
-        if (!idx.isValid()) return;
-        ArchiveItem *it = static_cast<ArchiveItem*>(idx.internalPointer());
 
         QMenu menu(this);
-        QAction *addFolder = menu.addAction("Add Folder");
-        QAction *removeItem = menu.addAction("Remove");
-        QAction *showMeta = menu.addAction("Show Metadata");
+        QAction *addFilesAct = menu.addAction(QIcon::fromTheme("list-add"), "Add Files...");
+        QAction *addFolderAct = menu.addAction(QIcon::fromTheme("folder-new"), "Add Folder...");
+        menu.addSeparator();
+        QAction *extractAct = menu.addAction(QIcon::fromTheme("document-save"), "Extract...");
+        QAction *removeAct = menu.addAction(QIcon::fromTheme("edit-delete"), "Remove");
+        QAction *renameAct = menu.addAction(QIcon::fromTheme("edit-rename"), "Rename...");
+        menu.addSeparator();
+        QAction *showMetaAct = menu.addAction("Show Metadata");
+
+        bool hasSelection = idx.isValid();
+        extractAct->setEnabled(hasSelection);
+        removeAct->setEnabled(hasSelection);
+        renameAct->setEnabled(hasSelection);
+        showMetaAct->setEnabled(hasSelection);
 
         QAction *selected = menu.exec(archiveView->viewport()->mapToGlobal(pos));
         if (!selected) return;
 
-        if (selected == addFolder) {
+        if (selected == addFilesAct) {
+            QStringList files = QFileDialog::getOpenFileNames(this, "Select Files to Add");
+            if (!files.isEmpty()) {
+                QString destPath = "";
+                if (hasSelection) {
+                    ArchiveItem *it = static_cast<ArchiveItem*>(idx.internalPointer());
+                    if (it->type == ArchiveItem::NodeType::Folder) destPath = it->fullPathInArchive;
+                    else if (it->parent) destPath = it->parent->fullPathInArchive;
+                }
+                if (backend->addFiles(files, destPath)) {
+                    reloadArchive();
+                    status->showMessage("Added files successfully.");
+                } else {
+                    QMessageBox::warning(this, "Error", "Failed to add files.");
+                }
+            }
+        } else if (selected == addFolderAct) {
             bool ok;
             QString name = QInputDialog::getText(this, "New Folder", "Folder Name:", QLineEdit::Normal, QString(), &ok);
             if (ok && !name.isEmpty()) {
-                // create model node
-                ArchiveItem *newFolder = new ArchiveItem();
-                newFolder->name = name;
-                newFolder->type = ArchiveItem::NodeType::Folder;
-                newFolder->parent = it;
-                newFolder->fullPathInArchive = it->fullPathInArchive.isEmpty() ? name : it->fullPathInArchive + "/" + name;
-                it->children << newFolder;
-                it->childrenPopulated = true;
-                archiveModel->layoutChanged();
+                QString destPath = "";
+                if (hasSelection) {
+                    ArchiveItem *it = static_cast<ArchiveItem*>(idx.internalPointer());
+                    if (it->type == ArchiveItem::NodeType::Folder) destPath = it->fullPathInArchive;
+                    else if (it->parent) destPath = it->parent->fullPathInArchive;
+                }
 
-                // create placeholder file in archive to represent the folder (zip has no empty dir support)
-                QTemporaryFile tmp;
-                tmp.open();
-                // empty placeholder content
-                tmp.write(QByteArray());
-                tmp.flush();
-                QString placeholderPath = newFolder->fullPathInArchive + "/.placeholder";
-                // we need to add file with that path into the archive: create a temp file at same relative path then zip it
-                // For CLI backend, we just add the temp file (zip will store file name only if run from correct dir)
-                // Workaround: change cwd to temp dir and use zip with -j to store specified path
-                // Simpler approach: add placeholder file at top-level and rely on path metadata in zip not kept here for demo.
-                backend->addFiles({tmp.fileName()}, "");
-                status->showMessage("Added folder (placeholder created)");
+                // Create placeholder file to represent empty folder
+                QTemporaryDir tmpDir;
+                QString placeHolderPath = tmpDir.filePath(".placeholder");
+                QFile f(placeHolderPath);
+                f.open(QIODevice::WriteOnly);
+                f.close();
+
+                QString destRel = destPath.isEmpty() ? name : (destPath + "/" + name);
+
+                if (backend->addFiles({placeHolderPath}, destRel)) {
+                    reloadArchive();
+                    status->showMessage("Added folder: " + name);
+                } else {
+                    QMessageBox::warning(this, "Error", "Failed to add folder.");
+                }
             }
-        } else if (selected == removeItem) {
-            // collect all paths under this node
+        } else if (selected == extractAct) {
+            ArchiveItem *it = static_cast<ArchiveItem*>(idx.internalPointer());
+            QString entry = archiveModel->pathForIndex(idx);
+            QString saveDir = QFileDialog::getExistingDirectory(this, "Extract to...");
+            if (!saveDir.isEmpty()) {
+                QString destPath = saveDir + "/" + it->name;
+                if (it->type == ArchiveItem::NodeType::File || it->type == ArchiveItem::NodeType::ArchiveFolder) {
+                    QString tmp;
+                    if (backend->extractEntryToTemp(entry, tmp)) {
+                        QFile::copy(tmp, destPath);
+                        status->showMessage("Extracted " + it->name);
+                    } else {
+                        QMessageBox::warning(this, "Error", "Failed to extract.");
+                    }
+                } else if (it->type == ArchiveItem::NodeType::Folder) {
+                    if (backend->extractEntry(entry, destPath)) {
+                        status->showMessage("Extracted folder " + it->name);
+                    } else {
+                        QMessageBox::warning(this, "Error", "Failed to extract folder.");
+                    }
+                }
+            }
+        } else if (selected == removeAct) {
+            ArchiveItem *it = static_cast<ArchiveItem*>(idx.internalPointer());
             QStringList toRemove;
             collectPathsRecursively(it, toRemove);
-            // call backend remove
+
             bool ok = backend->removeEntries(toRemove);
-            if (!ok) {
-                QMessageBox::warning(this, "Remove failed", "Backend failed to remove entries (CLI may rebuild archive).");
+            if (ok) {
+                reloadArchive();
+                status->showMessage("Removed selected entry/entries.");
             } else {
-                // remove nodes in model
-                ArchiveItem *parent = it->parent;
-                if (parent) parent->children.removeOne(it);
-                delete it;
-                archiveModel->layoutChanged();
-                status->showMessage("Removed selected entry/entries");
+                QMessageBox::warning(this, "Error", "Failed to remove entries.");
             }
-        } else if (selected == showMeta) {
-            // show metadata of current archive or entry
-            QString entry = archiveModel->pathForIndex(idx);
-            QString tmp;
-            if (!entry.isEmpty() && backend->extractEntryToTemp(entry, tmp)) {
-                // attempt to read manifest inside that extracted entry if it's an archive
-                QMessageBox::information(this, "Show Metadata", QString("Entry path: %1").arg(entry));
-            } else {
-                QMessageBox::information(this, "Archive Metadata", metadataView->toPlainText());
-            }
+        } else if (selected == renameAct) {
+            QMessageBox::information(this, "Rename", "Renaming is not yet fully implemented in this CLI backend demo.");
+        } else if (selected == showMetaAct) {
+            QMessageBox::information(this, "Archive Metadata", metadataView->toPlainText());
         }
     }
 
 private:
-    // helper to collect all file paths under node (full archive paths)
     void collectPathsRecursively(ArchiveItem *node, QStringList &out) {
         if (!node) return;
-        if (node->type == ArchiveItem::NodeType::File || node->type == ArchiveItem::NodeType::ArchiveFolder) {
-            out << node->fullPathInArchive;
-        } else {
-            // folder: include children recursively
+        out << node->fullPathInArchive;
+        if (node->type == ArchiveItem::NodeType::Folder) {
             for (ArchiveItem *ch : node->children) collectPathsRecursively(ch, out);
         }
     }
 
-    // Password/prompt + load flow
     void attemptPasswordAndLoadArchive(ArchiveHandler *handler, const QString &archivePath) {
-        // try per-archive cached password first
         if (passwordCache.contains(archivePath)) {
             handler->setPassword(passwordCache[archivePath]);
             QStringList entries = handler->listEntries();
             if (!entries.isEmpty()) { loadArchiveEntries(entries, archivePath); return; }
         }
-        // try global passwords
         for (const QString &pw : globalPasswords) {
             handler->setPassword(pw);
             QStringList entries = handler->listEntries();
             if (!entries.isEmpty()) {
-                // cache for this archive
                 passwordCache[archivePath] = pw;
                 loadArchiveEntries(entries, archivePath);
                 return;
             }
         }
-        // prompt user
         bool ok;
         QString pw = QInputDialog::getText(this, "Password Required", QString("Enter password for %1").arg(QFileInfo(archivePath).fileName()), QLineEdit::Password, QString(), &ok);
-        if (!ok) return;  // user pressed Cancel
-        // Allow empty passwords (try without -P)
+        if (!ok) return;
         handler->setPassword(pw);
         QStringList entries = handler->listEntries();
         if (!entries.isEmpty()) {
             passwordCache[archivePath] = pw;
-            if (!pw.isEmpty() && !globalPasswords.contains(pw))
-                globalPasswords << pw;
+            if (!pw.isEmpty() && !globalPasswords.contains(pw)) globalPasswords << pw;
             loadArchiveEntries(entries, archivePath);
             return;
         }
         QMessageBox::warning(this, "Password Failed", "Password did not work.");
-}
+    }
 
-    // try known passwords when extracting nested entry (returns true and tmpPath if success)
     bool tryPasswordsForEntryAndExtract(const QString &entry, QString &outTmp) {
-        // try per-archive password
         QString apath = backend->archivePath();
         if (passwordCache.contains(apath)) {
             backend->setPassword(passwordCache[apath]);
             if (backend->extractEntryToTemp(entry, outTmp)) return true;
         }
-        // try global passwords
         for (const QString &pw : globalPasswords) {
             backend->setPassword(pw);
             if (backend->extractEntryToTemp(entry, outTmp)) return true;
@@ -554,31 +767,22 @@ private:
     }
 
     void promptPasswordForArchiveAndLoad(const QString &entryInCurrent) {
-        // prompt user for password to extract nested archive entry -> we will try that password then load
         bool ok;
         QString pw = QInputDialog::getText(this, "Password Required", QString("Enter password to extract %1").arg(entryInCurrent), QLineEdit::Password, QString(), &ok);
         if (!ok || pw.isEmpty()) return;
-        // attempt with this password
         backend->setPassword(pw);
         QString tmp;
         if (backend->extractEntryToTemp(entryInCurrent, tmp)) {
-            // success: store pw in cache for current archive
             passwordCache[backend->archivePath()] = pw;
             if (!globalPasswords.contains(pw)) globalPasswords << pw;
-            // now open nested
             CliArchiveHandler *nested = new CliArchiveHandler(this);
             if (nested->openArchive(tmp)) {
-                // push stack and switch
                 archiveStack << QFileInfo(currentArchive).fileName() + ":" + entryInCurrent;
                 updateStatusBar();
                 delete backend;
                 backend = nested;
                 currentArchive = tmp;
-                archiveModel->clear();
-                archiveModel->populateFromList(backend->listEntries());
-                auto meta = loadMetadata(backend);
-                metadataView->setPlainText(QString("Nested Version: %1\nCreated: %2\nTags: %3")
-                                           .arg(meta.version).arg(meta.created).arg(meta.tags.join(", ")));
+                reloadArchive();
             }
         } else {
             QMessageBox::warning(this, "Extract Failed", "Could not extract nested archive with provided password.");
@@ -586,28 +790,33 @@ private:
     }
 
     void loadArchiveEntries(const QStringList &entries, const QString &archivePath) {
-        // set UI, populate model root-level entries
         archiveModel->clear();
         archiveModel->populateFromList(entries);
         auto meta = loadMetadata(backend);
         metadataView->setPlainText(QString("Version: %1\nCreated: %2\nTags: %3")
                                    .arg(meta.version).arg(meta.created).arg(meta.tags.join(", ")));
-        // reset archive stack to just this archive
         archiveStack.clear();
         archiveStack << QFileInfo(archivePath).fileName();
         updateStatusBar();
         status->showMessage(QString("Opened: %1").arg(archivePath));
     }
 
+    void reloadArchive() {
+        archiveModel->clear();
+        archiveModel->populateFromList(backend->listEntries());
+        auto meta = loadMetadata(backend);
+        metadataView->setPlainText(QString("Version: %1\nCreated: %2\nTags: %3")
+                                   .arg(meta.version).arg(meta.created).arg(meta.tags.join(", ")));
+        updateStatusBar();
+    }
+
     void updateStatusBar() {
         QString s = archiveStack.join(" > ");
-        // show lock icon if password cached for current archive
         QString lock = "";
         if (passwordCache.contains(backend->archivePath())) lock = " 🔒";
         status->showMessage(s + lock);
     }
 
-    // preview helper
     void previewFile(const QString &path) {
         QFileInfo fi(path);
         QMimeDatabase db;
@@ -637,11 +846,10 @@ private:
         QDesktopServices::openUrl(QUrl::fromLocalFile(path));
     }
 
-    // members
     QFileSystemModel *fsModel;
     QTreeView *fsView;
     ArchiveModel *archiveModel;
-    QTreeView *archiveView;
+    ArchiveTreeView *archiveView;
     QSplitter *splitter;
     QDockWidget *metaDock;
     QTextEdit *metadataView;
@@ -650,15 +858,11 @@ private:
     ArchiveHandler *backend;
     QString currentArchive;
 
-    // password caches
     QMap<QString, QString> passwordCache;
     QStringList globalPasswords;
-
-    // nested archive stack for status bar
     QStringList archiveStack;
 };
 
-// main
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     MainWindow w;
@@ -667,4 +871,3 @@ int main(int argc, char **argv) {
 }
 
 #include "main.moc"
-
